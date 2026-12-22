@@ -28,6 +28,14 @@ export ENABLE_TELEGRAM_INBOX="true"
 uvicorn render_server:app --host 0.0.0.0 --port 8000
 ```
 
+## Deploy on Railway (FFmpeg + FFprobe Included)
+Railway's default Python buildpack does **not** install `ffmpeg`/`ffprobe`, so this folder includes `Dockerfile`, `railway.json`, and `nixpacks.toml` to install **FFmpeg, FFprobe, and Bengali/Unicode Noto fonts** automatically:
+1. Push your repo to GitHub and create a new **Railway** service from it.
+2. In **Settings → Root Directory**, set `backend`. Railway detects `Dockerfile` / `railway.json` automatically and builds with FFmpeg + FFprobe installed.
+3. Add **Variables**: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, and optionally `TELEGRAM_LOCAL_API_URL` (for 2 GB videos) and `ENABLE_TELEGRAM_INBOX=true`.
+4. (Recommended) Add a **Railway Volume** mounted at `/app/output` so permanently saved MP4s survive redeploys.
+5. Copy the Railway public URL into **Export & Backend → Backend Server URL** in the frontend.
+
 ## Key Endpoints
 - `GET /api/render/health` — Live CPU, RAM, uptime, queue length, saved MP4 count, Telegram & 2 GB local API status
 - `POST /api/render/upload-zip` — Streamed ZIP upload (up to 2 GB)
