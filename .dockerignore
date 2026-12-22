@@ -1,0 +1,7 @@
+.git
+.railway
+output
+inbox
+processed
+__pycache__
+.env
