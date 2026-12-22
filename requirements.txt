@@ -1,0 +1,11 @@
+# CLI Video Pipeline
+edge-tts>=6.1.12
+moviepy>=1.0.3
+Pillow>=10.0.0
+numpy>=1.24.0
+
+# Standalone Cloud Render Queue Server (render_server.py)
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+python-multipart>=0.0.12
+requests>=2.32.0

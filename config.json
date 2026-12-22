@@ -1,0 +1,60 @@
+{
+  "video": {
+    "width": 1080,
+    "height": 1920,
+    "fps": 30,
+    "output_file": "output/mcq_reel.mp4"
+  },
+  "headline": "বিসিএস প্রস্তুতি • সাধারণ জ্ঞান",
+  "voice": {
+    "provider": "edge-tts",
+    "name": "bn-BD-PradeepNeural",
+    "rate": "+0%",
+    "pitch": "+0Hz"
+  },
+  "timing": {
+    "timer_seconds": 5,
+    "pause_after_question": 0.45,
+    "pause_between_options": 0.28,
+    "reveal_duration": 2.2,
+    "slide_duration": 0.48
+  },
+  "colors": {
+    "background": "#0B1120",
+    "headline_bg": "#1E293B",
+    "headline_text": "#F8FAFC",
+    "card_bg": "#111827",
+    "card_border": "#334155",
+    "question_text": "#F8FAFC",
+    "option_text": "#E2E8F0",
+    "question_glow": "#38BDF8",
+    "option_glow": "#F59E0B",
+    "correct_glow": "#22C55E",
+    "correct_bg": "#14532D",
+    "timer_color": "#38BDF8",
+    "timer_bg": "#1E293B"
+  },
+  "font": {
+    "path": "",
+    "headline_size": 46,
+    "question_size": 44,
+    "option_size": 36,
+    "timer_size": 76
+  },
+  "layout": {
+    "headline_show": true,
+    "headline_y": 6,
+    "headline_align": "center",
+    "counter_show": true,
+    "counter_offset": 36,
+    "mcq_position_y": 36,
+    "mcq_margin_x": 76,
+    "mcq_gap": 40,
+    "option_gap": 24,
+    "option_columns": "auto",
+    "timer_y": 86,
+    "timer_scale": 1,
+    "reveal_show_badge": true,
+    "reveal_y": 87
+  }
+}

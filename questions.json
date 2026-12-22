@@ -1,0 +1,51 @@
+{
+  "headline": "বিসিএস প্রস্তুতি • সাধারণ জ্ঞান",
+  "questions": [
+    {
+      "question": "বাংলাদেশের সংবিধান কবে গণপরিষদে গৃহীত হয়?",
+      "options": [
+        "৪ নভেম্বর ১৯৭২",
+        "১৬ ডিসেম্বর ১৯৭২",
+        "২৬ মার্চ ১৯৭১",
+        "১০ এপ্রিল ১৯৭১"
+      ],
+      "correct_index": 0,
+      "correct_answer": "৪ নভেম্বর ১৯৭২",
+      "layout": {
+        "headline_y": 6,
+        "mcq_position_y": 36,
+        "timer_y": 86,
+        "reveal_y": 87
+      },
+      "voice": {
+        "provider": "edge-tts",
+        "name": "bn-BD-PradeepNeural",
+        "rate": "+0%",
+        "pitch": "+0Hz"
+      }
+    },
+    {
+      "question": "বাংলাদেশের জাতীয় সংসদ ভবনের প্রধান স্থপতি কে?",
+      "options": [
+        "হামিদুর রহমান",
+        "লুই আই কান",
+        "ফজলুর রহমান খান",
+        "নিতুন কুণ্ডু"
+      ],
+      "correct_index": 1,
+      "correct_answer": "লুই আই কান",
+      "layout": {
+        "headline_y": 6,
+        "mcq_position_y": 36,
+        "timer_y": 86,
+        "reveal_y": 87
+      },
+      "voice": {
+        "provider": "edge-tts",
+        "name": "bn-BD-NabanitaNeural",
+        "rate": "+0%",
+        "pitch": "+0Hz"
+      }
+    }
+  ]
+}
