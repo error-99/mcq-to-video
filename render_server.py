@@ -49,6 +49,78 @@ from fastapi.responses import FileResponse, JSONResponse
 # App & Runtime Configuration (All Secrets Strictly Server-Side Env Vars)
 # ---------------------------------------------------------------------------
 BASE_DIR = pathlib.Path(__file__).resolve().parent
+
+
+def _load_dotenv_files() -> List[str]:
+    """Load backend/.env (and project-root .env) without extra dependencies.
+
+    Real environment variables always win. This matters for the Local Bot
+    API: putting TELEGRAM_LOCAL_API_URL in backend/.env previously did
+    nothing, so the bot silently stayed on the cloud API (20 MB download /
+    50 MB upload limits) even after a local telegram-bot-api was added.
+    """
+    loaded: List[str] = []
+    for env_path in (BASE_DIR / ".env", BASE_DIR.parent / ".env", pathlib.Path.cwd() / ".env"):
+        try:
+            resolved = env_path.resolve()
+        except Exception:
+            continue
+        if str(resolved) in loaded or not resolved.is_file():
+            continue
+        try:
+            lines = resolved.read_text(encoding="utf-8").splitlines()
+        except Exception:
+            continue
+        loaded.append(str(resolved))
+        for raw_line in lines:
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[len("export ") :].lstrip()
+            if "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            key = key.strip()
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                value = value[1:-1]
+            if key and key not in os.environ:
+                os.environ[key] = value
+    return loaded
+
+
+ENV_FILES_LOADED = _load_dotenv_files()
+
+
+def _env_first(*names: str) -> str:
+    for name in names:
+        value = os.getenv(name, "").strip()
+        if value:
+            return value
+    return ""
+
+
+def _normalize_local_api_url(raw: str) -> str:
+    """Accept 127.0.0.1:8081, http://127.0.0.1:8081, .../bot, trailing /."""
+    text = str(raw or "").strip().strip('"').strip("'").rstrip("/")
+    if not text:
+        return ""
+    if "://" not in text:
+        text = f"http://{text}"
+    parsed = urlparse(text)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return ""
+    path = parsed.path.rstrip("/")
+    # Users sometimes paste the full bot endpoint; keep only the server base.
+    for suffix in ("/bot",):
+        if path.endswith(suffix):
+            path = path[: -len(suffix)]
+    if "/bot" in path:
+        path = path.split("/bot")[0]
+    return f"{parsed.scheme}://{parsed.netloc}{path}".rstrip("/")
+
+
 OUTPUT_DIR = pathlib.Path(os.getenv("OUTPUT_DIR") or (BASE_DIR / "output")).resolve()
 INBOX_DIR = pathlib.Path(os.getenv("INBOX_DIR") or (BASE_DIR / "inbox")).resolve()
 PROCESSED_DIR = pathlib.Path(os.getenv("PROCESSED_DIR") or (BASE_DIR / "processed")).resolve()
@@ -64,13 +136,27 @@ MAX_EXTRACTED_BYTES = max(MAX_ZIP_BYTES * 2, 250 * 1024 * 1024)
 MAX_ZIP_ENTRIES = 1200
 MAX_JOB_HISTORY = 100
 
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-TELEGRAM_DEFAULT_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
-TELEGRAM_LOCAL_API_URL = os.getenv("TELEGRAM_LOCAL_API_URL", "").strip().rstrip("/")
-ENABLE_TELEGRAM_INBOX = os.getenv("ENABLE_TELEGRAM_INBOX", "false").strip().lower() in (
+TELEGRAM_BOT_TOKEN = _env_first("TELEGRAM_BOT_TOKEN", "TELEGRAM_TOKEN", "BOT_TOKEN")
+TELEGRAM_DEFAULT_CHAT_ID = _env_first("TELEGRAM_CHAT_ID", "TELEGRAM_DEFAULT_CHAT_ID")
+TELEGRAM_LOCAL_API_URL = _normalize_local_api_url(
+    _env_first(
+        "TELEGRAM_LOCAL_API_URL",
+        "TELEGRAM_LOCAL_BOT_API_URL",
+        "LOCAL_BOT_API_URL",
+        "TELEGRAM_API_URL",
+        "TELEGRAM_BOT_API_URL",
+    )
+)
+# Shared folder where a Local Bot API server (e.g. in Docker) stores files,
+# if it is not the same filesystem path this backend sees.
+TELEGRAM_LOCAL_FILES_DIR = _env_first(
+    "TELEGRAM_LOCAL_FILES_DIR", "TELEGRAM_BOT_API_FILES_DIR", "LOCAL_BOT_API_FILES_DIR"
+)
+ENABLE_TELEGRAM_INBOX = _env_first("ENABLE_TELEGRAM_INBOX", "TELEGRAM_INBOX").lower() in (
     "1",
     "true",
     "yes",
+    "on",
 )
 
 app = FastAPI(title="MCQ Reel Studio Backend", version="2.0.0")
@@ -98,12 +184,66 @@ def _now_iso() -> str:
 
 
 def _get_telegram_api_base() -> str:
-    """Return validated local Bot API base URL if set by server env, else official API."""
-    if TELEGRAM_LOCAL_API_URL:
-        parsed = urlparse(TELEGRAM_LOCAL_API_URL)
-        if parsed.scheme in ("http", "https") and parsed.netloc:
-            return TELEGRAM_LOCAL_API_URL
-    return "https://api.telegram.org"
+    """Local Bot API base URL if configured (env or backend/.env), else cloud."""
+    return TELEGRAM_LOCAL_API_URL or "https://api.telegram.org"
+
+
+def _telegram_is_local_api() -> bool:
+    return bool(TELEGRAM_LOCAL_API_URL)
+
+
+def _telegram_limits_mb() -> Dict[str, int]:
+    """Cloud Bot API: 20 MB download / 50 MB upload. Local Bot API: 2 GB."""
+    if _telegram_is_local_api():
+        return {"download": 2000, "upload": 2000}
+    return {"download": 20, "upload": 50}
+
+
+_telegram_status_cache: Dict[str, Any] = {"at": 0.0, "value": None}
+
+
+def _telegram_api_status() -> Dict[str, Any]:
+    """Cached getMe check so the frontend can show if the local API works."""
+    now = time.time()
+    cached = _telegram_status_cache.get("value")
+    if cached is not None and now - float(_telegram_status_cache.get("at") or 0) < 30:
+        return cached
+    api_base = _get_telegram_api_base()
+    parsed = urlparse(api_base)
+    status: Dict[str, Any] = {
+        "apiBase": f"{parsed.scheme}://{parsed.netloc}",
+        "localApi": _telegram_is_local_api(),
+        "reachable": None,
+        "botUsername": None,
+        "error": None,
+        "maxDownloadMb": _telegram_limits_mb()["download"],
+        "maxUploadMb": _telegram_limits_mb()["upload"],
+        "envFilesLoaded": [pathlib.Path(p).name for p in ENV_FILES_LOADED],
+    }
+    if TELEGRAM_BOT_TOKEN:
+        try:
+            resp = requests.get(
+                f"{api_base}/bot{TELEGRAM_BOT_TOKEN}/getMe", timeout=4
+            )
+            body = (
+                resp.json()
+                if resp.headers.get("content-type", "").startswith("application/json")
+                else {}
+            )
+            if resp.ok and body.get("ok"):
+                status["reachable"] = True
+                status["botUsername"] = (body.get("result") or {}).get("username")
+            else:
+                status["reachable"] = False
+                status["error"] = str(
+                    body.get("description") or f"Telegram HTTP {resp.status_code}"
+                )[:300]
+        except Exception as exc:
+            status["reachable"] = False
+            status["error"] = str(exc)[:300]
+    _telegram_status_cache["at"] = now
+    _telegram_status_cache["value"] = status
+    return status
 
 
 def _is_safe_callback_url(raw: Any) -> Optional[str]:
@@ -1197,6 +1337,127 @@ def _telegram_help_text() -> str:
     )
 
 
+
+def _fetch_telegram_zip(
+    file_id: str, file_size: Any = 0
+) -> tuple[Optional[pathlib.Path], str]:
+    """Download a ZIP sent to the bot. Returns (path, "") or (None, error_html).
+
+    Cloud Bot API can only download files up to 20 MB. A Local Bot API
+    server (TELEGRAM_LOCAL_API_URL in backend/.env or server env, then
+    restart this backend) raises that to 2 GB.
+    """
+    api_base = _get_telegram_api_base()
+    local_api = _telegram_is_local_api()
+    try:
+        size = int(file_size or 0)
+    except (TypeError, ValueError):
+        size = 0
+    if size > 20 * 1024 * 1024 and not local_api:
+        return None, (
+            "❌ <b>ZIP is over the 20 MB cloud Bot API limit</b>\n"
+            f"📦 {_format_bytes(size)} — this backend is still using the "
+            "<b>cloud</b> Bot API (api.telegram.org), so Telegram will not "
+            "let it download this file.\n"
+            "Fix: run telegram-bot-api with <code>--local</code>, set "
+            "<code>TELEGRAM_LOCAL_API_URL=http://127.0.0.1:8081</code> in "
+            "<code>backend/.env</code>, then <b>restart this backend</b>. "
+            "Check Export page → Telegram card shows “Local API · 2 GB”.\n"
+            "Or use frontend <b>Import ZIP → Send to Backend</b> (no 20 MB limit)."
+        )
+    try:
+        info_resp = requests.get(
+            f"{api_base}/bot{TELEGRAM_BOT_TOKEN}/getFile",
+            params={"file_id": file_id},
+            timeout=60,
+        )
+        info = (
+            info_resp.json()
+            if info_resp.headers.get("content-type", "").startswith("application/json")
+            else {}
+        )
+    except Exception as exc:
+        return None, (
+            "❌ <b>Could not reach the Telegram Bot API</b>\n"
+            f"{_tg_escape(str(exc)[:400])}\n"
+            + (
+                f"Local API base: <code>{_tg_escape(api_base)}</code> — is "
+                "telegram-bot-api running there with the same bot token?"
+                if local_api
+                else "Check the backend internet connection and bot token."
+            )
+        )
+    file_path = str(((info.get("result") or {}).get("file_path")) or "")
+    if not info_resp.ok or not info.get("ok") or not file_path:
+        description = str(info.get("description") or f"HTTP {info_resp.status_code}")
+        hint = (
+            "Local API is configured but rejected getFile. Check: "
+            "telegram-bot-api runs with <code>--local</code>, uses the same "
+            "bot token, and the bot was logged out from the cloud Bot API "
+            "(logOut) before local use."
+            if local_api
+            else "If this ZIP is over 20 MB, the cloud Bot API cannot fetch "
+            "it — set up the Local Bot API (see above) or use frontend "
+            "Import ZIP → Send to Backend."
+        )
+        return None, (
+            "❌ <b>Could not download that ZIP from Telegram</b>\n"
+            f"Telegram said: {_tg_escape(description[:400])}\n{hint}"
+        )
+
+    tmp_zip = WORK_ROOT / f"tg_{secrets.token_hex(6)}.zip"
+    try:
+        # Local Bot API (--local) returns an absolute path on its filesystem.
+        candidates: List[pathlib.Path] = []
+        raw_path = pathlib.Path(file_path)
+        if raw_path.is_absolute():
+            candidates.append(raw_path)
+        if TELEGRAM_LOCAL_FILES_DIR:
+            files_root = pathlib.Path(TELEGRAM_LOCAL_FILES_DIR)
+            candidates.append(files_root / raw_path.name)
+            candidates.append(files_root / file_path.lstrip("/"))
+        for candidate in candidates:
+            if candidate.is_file():
+                shutil.copyfile(candidate, tmp_zip)
+                return tmp_zip, ""
+        if raw_path.is_absolute() and local_api:
+            # Different machine/container than telegram-bot-api: try HTTP,
+            # and if that fails explain the shared-folder fix below.
+            pass
+        dl_url = f"{api_base}/file/bot{TELEGRAM_BOT_TOKEN}/{file_path.lstrip('/')}"
+        written = 0
+        with requests.get(dl_url, stream=True, timeout=1200) as dl:
+            dl.raise_for_status()
+            with open(tmp_zip, "wb") as out:
+                for chunk in dl.iter_content(chunk_size=1024 * 1024):
+                    if not chunk:
+                        continue
+                    written += len(chunk)
+                    if written > MAX_ZIP_BYTES:
+                        raise ValueError(
+                            f"ZIP exceeds backend limit ({MAX_UPLOAD_MB} MB)."
+                        )
+                    out.write(chunk)
+        if written < 100:
+            raise ValueError("Downloaded ZIP is empty or incomplete.")
+        return tmp_zip, ""
+    except Exception as exc:
+        tmp_zip.unlink(missing_ok=True)
+        shared_hint = (
+            "\nLocal API returned a file path this backend cannot see "
+            f"(<code>{_tg_escape(file_path[:200])}</code>). Run both on the "
+            "same machine/volume, or set "
+            "<code>TELEGRAM_LOCAL_FILES_DIR</code> in backend/.env to the "
+            "shared telegram-bot-api files folder and restart."
+            if local_api and pathlib.Path(file_path).is_absolute()
+            else ""
+        )
+        return None, (
+            "❌ <b>Could not download that ZIP from Telegram</b>\n"
+            f"{_tg_escape(str(exc)[:400])}{shared_hint}"
+        )
+
+
 def _telegram_inbox_loop() -> None:
     """Polls Telegram Bot for shared/uploaded .zip bundles (supports up to 2 GB via local API)."""
     if not (ENABLE_TELEGRAM_INBOX and TELEGRAM_BOT_TOKEN):
@@ -1261,39 +1522,16 @@ def _telegram_inbox_loop() -> None:
                     f"{_format_bytes(doc.get('file_size'))}\n"
                     "Checking the bundle and adding it to the render queue…",
                 )
-                info_resp = requests.get(
-                    f"{api_base}/bot{TELEGRAM_BOT_TOKEN}/getFile",
-                    params={"file_id": file_id},
-                    timeout=30,
+                tmp_zip, fetch_error = _fetch_telegram_zip(
+                    file_id, doc.get("file_size")
                 )
-                file_path = str(((info_resp.json().get("result") or {}).get("file_path")) or "")
-                if not file_path:
-                    error_text = (
-                        "❌ <b>Could not download that ZIP from Telegram</b>\n"
-                        "Please send the .zip again. If it is over 20 MB, the "
-                        "cloud Bot API cannot fetch it — use the frontend "
-                        "Send ZIP to Render button, or a local Bot API server."
-                    )
+                if tmp_zip is None:
                     if status_message_id:
-                        _edit_telegram_message(chat_id, status_message_id, error_text)
+                        _edit_telegram_message(chat_id, status_message_id, fetch_error)
                     else:
-                        _send_telegram_message(chat_id, error_text)
+                        _send_telegram_message(chat_id, fetch_error)
                     continue
-
-                tmp_zip = WORK_ROOT / f"tg_{secrets.token_hex(6)}.zip"
                 try:
-                    # Local Bot API returns an absolute local path when running on same host
-                    local_candidate = pathlib.Path(file_path)
-                    if local_candidate.is_absolute() and local_candidate.is_file():
-                        shutil.copyfile(local_candidate, tmp_zip)
-                    else:
-                        dl_url = f"{api_base}/file/bot{TELEGRAM_BOT_TOKEN}/{file_path}"
-                        with requests.get(dl_url, stream=True, timeout=600) as dl:
-                            dl.raise_for_status()
-                            with open(tmp_zip, "wb") as out:
-                                for chunk in dl.iter_content(chunk_size=1024 * 1024):
-                                    if chunk:
-                                        out.write(chunk)
                     # Enqueue edits the "ZIP received" message into the live
                     # queue/render status card for this job.
                     _enqueue_from_zip_path(
@@ -1325,6 +1563,23 @@ def _ensure_threads_started() -> None:
     global _threads_started
     with _state_lock:
         if not _threads_started:
+            limits = _telegram_limits_mb()
+            print(
+                "[Telegram] API base: "
+                f"{_get_telegram_api_base()} "
+                f"({'Local Bot API, 2 GB' if _telegram_is_local_api() else 'CLOUD Bot API, 20 MB download / 50 MB upload'})"
+                f" · inbox={'on' if ENABLE_TELEGRAM_INBOX else 'off'}"
+                f" · env files={ENV_FILES_LOADED or 'none'}"
+                f" · limits download={limits['download']}MB upload={limits['upload']}MB",
+                flush=True,
+            )
+            if not _telegram_is_local_api():
+                print(
+                    "[Telegram] To use a Local Bot API server, set "
+                    "TELEGRAM_LOCAL_API_URL=http://127.0.0.1:8081 in backend/.env "
+                    "(or server env) and RESTART this backend.",
+                    flush=True,
+                )
             threading.Thread(target=_worker_loop, daemon=True).start()
             threading.Thread(target=_inbox_watcher_loop, daemon=True).start()
             if ENABLE_TELEGRAM_INBOX and TELEGRAM_BOT_TOKEN:
@@ -1375,6 +1630,10 @@ def get_health() -> Dict[str, Any]:
         "defaultTelegramChatConfigured": bool(TELEGRAM_DEFAULT_CHAT_ID),
         "telegramLocalApiConfigured": bool(TELEGRAM_LOCAL_API_URL),
         "telegramInboxEnabled": bool(ENABLE_TELEGRAM_INBOX and TELEGRAM_BOT_TOKEN),
+        # Local Bot API diagnostics: if localApi is false the cloud limits
+        # apply (20 MB ZIP download from Telegram / 50 MB video upload),
+        # no matter what telegram-bot-api is running elsewhere.
+        "telegramApi": _telegram_api_status(),
         "inboxWatching": True,
         "recentCallbacks": callbacks[:8],
     }

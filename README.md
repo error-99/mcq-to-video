@@ -54,3 +54,14 @@ With `ENABLE_TELEGRAM_INBOX=true`, send the bot:
 - a render `.zip` — it replies with the live status card and sends the MP4 back
 - `/queue` or `/status` — current rendering job, waiting queue, recent jobs
 - `/help` — how it works
+
+## Local Bot API Still Showing 20 MB? (Fix)
+
+The backend now loads `backend/.env` automatically (real env vars win), and accepts `TELEGRAM_LOCAL_API_URL` values like `127.0.0.1:8081` or `http://127.0.0.1:8081/`. If ZIPs sent to the bot still hit 20 MB:
+1. Run `telegram-bot-api --api-id=... --api-hash=... --local --http-port=8081` (log the bot out from the cloud Bot API first if needed).
+2. Set `TELEGRAM_LOCAL_API_URL=http://127.0.0.1:8081` and `ENABLE_TELEGRAM_INBOX=true` in `backend/.env`.
+3. **Restart the backend** — startup log prints the API base and limits.
+4. Frontend **Export & Backend → Telegram** card must say **Local API ON · 2 GB** (it also shows the API base, bot username, and error if unreachable).
+5. If telegram-bot-api is in Docker/another machine and returns paths the backend cannot see, share its files folder and set `TELEGRAM_LOCAL_FILES_DIR` in `backend/.env`.
+
+Alternative with no Telegram limit: frontend **Import ZIP → Send to Backend**.
