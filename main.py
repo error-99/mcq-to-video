@@ -280,7 +280,15 @@ def ensure_sfx_files(sfx_dir: Path) -> Dict[str, Path]:
 # ---------------------------------------------------------------------------
 # Font Auto-Detection & Text Wrapping
 # ---------------------------------------------------------------------------
+_BUNDLED_FONTS_DIR = Path(__file__).resolve().parent / "fonts"
 FONT_CANDIDATES = [
+    # Bundled Bengali fonts shipped with MCQ Reel Studio (backend/fonts/)
+    str(_BUNDLED_FONTS_DIR / "HindSiliguri-Bold.ttf"),
+    str(_BUNDLED_FONTS_DIR / "NotoSansBengali-Bold.ttf"),
+    str(_BUNDLED_FONTS_DIR / "Kalpurush.ttf"),
+    str(_BUNDLED_FONTS_DIR / "SolaimanLipi.ttf"),
+    str(_BUNDLED_FONTS_DIR / "HindSiliguri-Regular.ttf"),
+    str(_BUNDLED_FONTS_DIR / "NotoSansBengali-Regular.ttf"),
     # Linux / Ubuntu / Debian / Arch Bengali & Unicode fonts
     "/usr/share/fonts/truetype/noto/NotoSansBengali-Bold.ttf",
     "/usr/share/fonts/truetype/noto/NotoSansBengali-SemiBold.ttf",
@@ -332,9 +340,17 @@ def resolve_font_path(custom_path: str, prefer_bengali: bool) -> Optional[str]:
     """Find the best available font file path."""
     if custom_path:
         expanded = Path(custom_path).expanduser()
-        if expanded.is_file():
-            print(f"[Font] Using custom font: {expanded}")
-            return str(expanded)
+        # Selected font from a render ZIP is relative, e.g. fonts/Kalpurush.ttf;
+        # also check next to this script and in backend/fonts/.
+        candidates = [
+            expanded,
+            Path(__file__).resolve().parent / expanded,
+            _BUNDLED_FONTS_DIR / expanded.name,
+        ]
+        for candidate in candidates:
+            if candidate.is_file():
+                print(f"[Font] Using custom font: {candidate}")
+                return str(candidate)
         print(f"[Font] Warning: custom font '{custom_path}' not found. Falling back to auto-detection.")
 
     if prefer_bengali:

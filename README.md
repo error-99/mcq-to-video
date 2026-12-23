@@ -43,3 +43,14 @@ Railway's default Python buildpack does **not** install `ffmpeg`/`ffprobe`, so t
 - `GET /api/render/saved` — All MP4 files permanently saved in `backend/output/`
 - `GET /api/render/saved/{filename}` — Download any saved MP4
 - `POST /api/render/callback` — Webhook callback receiver
+
+## Fonts in the ZIP & Telegram Status Messages
+
+The frontend Font Library packs the selected font into the ZIP as `fonts/<file>` and records `fontFile`/`fontName` in `manifest.json`. The same font files are mirrored in `backend/fonts/` for the local `main.py` pipeline. Job APIs return `fontFile`/`fontName`.
+
+When a job is sent to Telegram (`sendToTelegram`, a Telegram ZIP, or inbox ZIP with Telegram configured), the bot keeps **one self-updating status message** per job: 📥 ZIP received (with font + ZIP size) → ⏳ queue position → 🎬 rendering progress bar → 📤 sending video → ✅ ready (or ❌ failed with the reason). Waiting jobs' queue positions refresh as the queue moves.
+
+With `ENABLE_TELEGRAM_INBOX=true`, send the bot:
+- a render `.zip` — it replies with the live status card and sends the MP4 back
+- `/queue` or `/status` — current rendering job, waiting queue, recent jobs
+- `/help` — how it works

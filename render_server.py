@@ -19,6 +19,7 @@ Features:
 from __future__ import annotations
 
 import asyncio
+import html
 import ipaddress
 import json
 import math
@@ -347,8 +348,11 @@ def send_mp4_to_telegram(
     api_base = _get_telegram_api_base()
     url = f"{api_base}/bot{token}/sendVideo"
     caption = (
-        f"{job['title']} ({job['width']}x{job['height']} · {job['fps']}fps · "
-        f"{job['durationSec']:.1f}s · Saved on backend)"
+        f"🎬 {job['title']}\n"
+        f"❓ {job['questionCount']} questions · {job['width']}×{job['height']} · "
+        f"{job['fps']}fps · {job['durationSec']:.1f}s"
+        + (f"\n🔤 Font: {job['fontName']}" if job.get("fontName") else "")
+        + f"\n💾 Saved on backend · Job {job['id']}"
     )
 
     file_size_mb = mp4_path.stat().st_size / (1024 * 1024)
@@ -383,18 +387,169 @@ def send_mp4_to_telegram(
         return "failed", str(exc)
 
 
-def _send_telegram_message(chat_id: str, text: str) -> None:
+def _tg_escape(value: Any) -> str:
+    return html.escape(str(value or ""), quote=False)
+
+
+def _format_bytes(size: Any) -> str:
+    try:
+        n = float(size or 0)
+    except (TypeError, ValueError):
+        n = 0
+    if n <= 0:
+        return "0 KB"
+    if n < 1024 * 1024:
+        return f"{n / 1024:.0f} KB"
+    if n < 1024 * 1024 * 1024:
+        return f"{n / (1024 * 1024):.2f} MB"
+    return f"{n / (1024 * 1024 * 1024):.2f} GB"
+
+
+def _progress_bar(pct: Any) -> str:
+    filled = max(0, min(10, int(round(float(pct or 0) / 10))))
+    return "▓" * filled + "░" * (10 - filled)
+
+
+def _queue_position_of(job: Dict[str, Any]) -> int:
+    with _state_lock:
+        if job.get("status") == "queued":
+            try:
+                return list(_queue).index(job["id"]) + 1
+            except ValueError:
+                return int(job.get("_queuePosHint") or 1)
+    return 0
+
+
+def _job_telegram_text(job: Dict[str, Any], headline: str, note: str = "") -> str:
+    """One nice, self-updating Telegram status card per render job."""
+    source_label = {
+        "telegram": "Telegram ZIP",
+        "zip": "Frontend ZIP upload",
+        "inbox": "Inbox ZIP",
+        "json": "Render job",
+    }.get(str(job.get("source") or ""), "Render job")
+    lines = [
+        headline,
+        f"<b>{_tg_escape(job.get('title') or 'MCQ Reel')}</b>",
+        f"❓ {job.get('questionCount') or 0} questions · "
+        f"{job.get('width')}×{job.get('height')} · {job.get('fps')}fps",
+    ]
+    if job.get("fontName"):
+        font_line = f"🔤 Font: <b>{_tg_escape(job['fontName'])}</b>"
+        if job.get("fontFile"):
+            font_line += f" (<code>{_tg_escape(job['fontFile'])}</code>)"
+        lines.append(font_line)
+    if job.get("zipSizeBytes"):
+        lines.append(f"📦 ZIP: {_format_bytes(job['zipSizeBytes'])} · {source_label}")
+
+    status = str(job.get("status") or "queued")
+    if status == "queued":
+        pos = _queue_position_of(job)
+        ahead = pos - 1
+        wait = "next up" if ahead == 0 else f"{ahead} job{'s' if ahead != 1 else ''} ahead"
+        lines.append(f"⏳ <b>In queue — position #{pos}</b> ({wait})")
+        lines.append("I will update this message when rendering starts.")
+    elif status == "rendering":
+        pct = int(job.get("progress") or 0)
+        lines.append(f"🎬 <b>Rendering… {pct}%</b>")
+        lines.append(f"{_progress_bar(pct)} {pct}%")
+        if job.get("stage"):
+            lines.append(_tg_escape(job["stage"]))
+    elif status == "completed":
+        lines.append("✅ <b>Render complete</b>")
+        detail = f"⏱ {float(job.get('durationSec') or 0):.1f}s"
+        if job.get("fileSizeBytes"):
+            detail += f" · {_format_bytes(job['fileSizeBytes'])}"
+        lines.append(detail)
+        if job.get("telegramStatus") == "sent":
+            lines.append("📤 Video sent above · 💾 saved on backend")
+        elif job.get("telegramStatus") in ("failed", "skipped"):
+            lines.append(
+                f"⚠️ Saved on backend, Telegram delivery: "
+                f"{_tg_escape(job.get('telegramNote') or job['telegramStatus'])}"
+            )
+        else:
+            lines.append("💾 Saved on backend")
+    elif status == "failed":
+        lines.append("❌ <b>Render failed</b>")
+        if job.get("error"):
+            lines.append(_tg_escape(str(job["error"])[:500]))
+        lines.append("Fix the ZIP and send it again, or check the backend logs.")
+    if note:
+        lines.append(_tg_escape(note))
+    lines.append(f"🆔 <code>{_tg_escape(job.get('id'))}</code> · Send /queue to see the queue")
+    return "\n".join(lines)
+
+
+def _send_telegram_message(chat_id: str, text: str) -> Optional[int]:
+    """Send an HTML Telegram message; return its message_id (or None)."""
     if not TELEGRAM_BOT_TOKEN or not chat_id:
-        return
+        return None
     api_base = _get_telegram_api_base()
     try:
-        requests.post(
+        resp = requests.post(
             f"{api_base}/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
-            json={"chat_id": chat_id, "text": text},
+            json={
+                "chat_id": chat_id,
+                "text": text,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+            },
             timeout=15,
         )
+        body = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
+        if resp.ok and body.get("ok"):
+            return int((body.get("result") or {}).get("message_id") or 0) or None
     except Exception:
         pass
+    return None
+
+
+def _edit_telegram_message(chat_id: str, message_id: int, text: str) -> bool:
+    if not TELEGRAM_BOT_TOKEN or not chat_id or not message_id:
+        return False
+    api_base = _get_telegram_api_base()
+    try:
+        resp = requests.post(
+            f"{api_base}/bot{TELEGRAM_BOT_TOKEN}/editMessageText",
+            json={
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "text": text,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+            },
+            timeout=15,
+        )
+        return bool(resp.ok)
+    except Exception:
+        return False
+
+
+def _notify_job_telegram(job: Dict[str, Any], headline: str, note: str = "") -> None:
+    """Send/edit this job's single Telegram status message (queue→render→done)."""
+    chat_id = str(job.get("telegramChatId") or "").strip()
+    if not TELEGRAM_BOT_TOKEN or not chat_id:
+        return
+    text = _job_telegram_text(job, headline, note)
+    if job.get("_tgLastText") == text:
+        return
+    message_id = job.get("telegramMessageId")
+    if message_id and _edit_telegram_message(chat_id, int(message_id), text):
+        job["_tgLastText"] = text
+        return
+    sent_id = _send_telegram_message(chat_id, text)
+    if sent_id:
+        job["telegramMessageId"] = sent_id
+        job["_tgLastText"] = text
+
+
+def _notify_queue_positions() -> None:
+    """Refresh waiting jobs' Telegram cards after the queue moves."""
+    with _state_lock:
+        queued = [_jobs[jid] for jid in list(_queue) if jid in _jobs]
+    for waiting in queued:
+        _notify_job_telegram(waiting, "⏳ <b>Waiting in render queue</b>")
 
 
 def post_callback(callback_url: Optional[str], job_view: Dict[str, Any]) -> Optional[str]:
@@ -437,6 +592,8 @@ def _public_job_view(job: Dict[str, Any]) -> Dict[str, Any]:
         "durationSec": job["durationSec"],
         "fileSizeBytes": job["fileSizeBytes"],
         "zipSizeBytes": job["zipSizeBytes"],
+        "fontFile": job.get("fontFile"),
+        "fontName": job.get("fontName"),
         "createdAt": job["createdAt"],
         "startedAt": job.get("startedAt"),
         "completedAt": job.get("completedAt"),
@@ -458,6 +615,7 @@ def _enqueue_from_zip_path(
     zip_size: int,
     chat_id_override: Optional[str] = None,
     force_telegram: bool = False,
+    telegram_message_id: Optional[int] = None,
 ) -> Dict[str, Any]:
     temp_id = secrets.token_hex(6)
     extract_dir = WORK_ROOT / f"bundle_{temp_id}"
@@ -479,6 +637,22 @@ def _enqueue_from_zip_path(
         title = str(manifest.get("title") or "MCQ Reel").strip()[:80] or "MCQ Reel"
         q_count = len({int(p["questionIndex"]) for p in phases})
 
+        # Selected font packed in the ZIP (fonts/<file>), if present.
+        font_file = str(manifest.get("fontFile") or "").strip()[:200] or None
+        font_name = str(manifest.get("fontName") or "").strip()[:120] or None
+        if font_file and resolve_bundle_file(extract_dir, font_file) is None:
+            font_name = f"{font_name or pathlib.PurePath(font_file).name} (missing in ZIP)"
+            font_file = None
+        elif font_file and not font_name:
+            font_name = pathlib.PurePath(font_file).name
+
+        send_to_telegram = bool(force_telegram or manifest.get("sendToTelegram"))
+        notify_chat_id = (
+            str(chat_id_override or "").strip()
+            or (str(manifest.get("telegramChatId") or "").strip() if send_to_telegram else "")
+            or (TELEGRAM_DEFAULT_CHAT_ID if send_to_telegram else "")
+        ) or None
+
         job_id = f"job_{secrets.token_hex(6)}"
         download_name = _safe_download_name(title, width, height)
         record: Dict[str, Any] = {
@@ -496,6 +670,10 @@ def _enqueue_from_zip_path(
             "durationSec": 0.0,
             "fileSizeBytes": 0,
             "zipSizeBytes": zip_size,
+            "fontFile": font_file,
+            "fontName": font_name,
+            "telegramChatId": notify_chat_id,
+            "telegramMessageId": telegram_message_id,
             "createdAt": _now_iso(),
             "downloadName": download_name,
             "telegramStatus": "none",
@@ -507,14 +685,22 @@ def _enqueue_from_zip_path(
             "fps": fps,
             "quality": quality,
             "extractedDir": str(extract_dir),
-            "sendToTelegram": bool(force_telegram or manifest.get("sendToTelegram")),
+            "sendToTelegram": send_to_telegram,
             "telegramChatId": chat_id_override or manifest.get("telegramChatId"),
             "callbackUrl": _is_safe_callback_url(manifest.get("callbackUrl")),
         }
 
+        # Telegram "ZIP received / in queue" card first (edits the inbox
+        # message when the ZIP came from Telegram), then join the queue so
+        # the worker cannot overtake this first status update.
         with _state_lock:
+            record["_queuePosHint"] = len(_queue) + 1
             _jobs[job_id] = record
             _job_payloads[job_id] = payload
+        _notify_job_telegram(
+            record, "📥 <b>ZIP received — added to render queue</b>"
+        )
+        with _state_lock:
             _queue.append(job_id)
 
         return record
@@ -555,6 +741,16 @@ def _process_job(job: Dict[str, Any], payload: Dict[str, Any]) -> None:
         with _state_lock:
             job["progress"] = max(0, min(99, int(round(pct))))
             job["stage"] = stage
+            bucket = int(job["progress"]) // 10
+            notify = bucket != job.get("_tgBucket") or "Telegram" in stage
+            job["_tgBucket"] = bucket
+        if notify:
+            headline = (
+                "📤 <b>Render done — sending video to Telegram…</b>"
+                if "Telegram" in stage
+                else "🎬 <b>Rendering your reel…</b>"
+            )
+            _notify_job_telegram(job, headline)
 
     try:
         if not _ffmpeg_available():
@@ -861,6 +1057,7 @@ def _process_job(job: Dict[str, Any], payload: Dict[str, Any]) -> None:
             )
             job["completedAt"] = _now_iso()
 
+        _notify_job_telegram(job, "✅ <b>Your reel is ready!</b>")
         cb_status = post_callback(payload.get("callbackUrl"), _public_job_view(job))
         if cb_status:
             with _state_lock:
@@ -872,6 +1069,7 @@ def _process_job(job: Dict[str, Any], payload: Dict[str, Any]) -> None:
             job["error"] = str(exc)
             job["stage"] = "Failed"
             job["completedAt"] = _now_iso()
+        _notify_job_telegram(job, "❌ <b>Render failed</b>")
         cb_status = post_callback(payload.get("callbackUrl"), _public_job_view(job))
         if cb_status:
             with _state_lock:
@@ -910,12 +1108,16 @@ def _worker_loop() -> None:
             job["startedAt"] = _now_iso()
             job["stage"] = "Starting render..."
             job["progress"] = 2
+            job["_tgBucket"] = -1
 
+        _notify_job_telegram(job, "🎬 <b>Rendering started</b>")
+        _notify_queue_positions()
         try:
             _process_job(job, payload)
         finally:
             with _state_lock:
                 _active_job_id = None
+            _notify_queue_positions()
 
 
 def _inbox_watcher_loop() -> None:
@@ -947,6 +1149,54 @@ def _inbox_watcher_loop() -> None:
         time.sleep(2.5)
 
 
+def _telegram_queue_text() -> str:
+    with _state_lock:
+        active = _jobs.get(_active_job_id) if _active_job_id else None
+        queued = [_jobs[jid] for jid in list(_queue) if jid in _jobs]
+        recent = sorted(_jobs.values(), key=lambda j: j["createdAt"], reverse=True)[:5]
+    lines = ["🎬 <b>MCQ Reel render queue</b>"]
+    if active:
+        lines.append(
+            f"▶️ Rendering: <b>{_tg_escape(active['title'])}</b> · "
+            f"{int(active.get('progress') or 0)}% · {_tg_escape(active.get('stage') or '')}"
+        )
+    else:
+        lines.append("▶️ Rendering: nothing right now")
+    if queued:
+        lines.append(f"⏳ Waiting: {len(queued)}")
+        for i, waiting in enumerate(queued[:10], start=1):
+            font = f" · 🔤 {_tg_escape(waiting['fontName'])}" if waiting.get("fontName") else ""
+            lines.append(
+                f"  #{i} <b>{_tg_escape(waiting['title'])}</b> "
+                f"({waiting.get('questionCount') or 0}Q{font})"
+            )
+    else:
+        lines.append("⏳ Waiting: 0 — queue is empty")
+    done = [j for j in recent if j["status"] in ("completed", "failed")]
+    if done:
+        lines.append("🕘 Recent:")
+        for job in done[:3]:
+            icon = "✅" if job["status"] == "completed" else "❌"
+            lines.append(f"  {icon} {_tg_escape(job['title'])}")
+    lines.append("📦 Send a render <b>.zip</b> here to add it to the queue.")
+    return "\n".join(lines)
+
+
+def _telegram_help_text() -> str:
+    return (
+        "👋 <b>MCQ Reel Studio Bot</b>\n"
+        "Send me a render <b>.zip</b> from the studio and I will:\n"
+        "📥 confirm the ZIP and its font\n"
+        "⏳ show your queue position\n"
+        "🎬 update rendering progress in the same message\n"
+        "📤 send the finished MP4 back here\n\n"
+        "Commands:\n"
+        "/queue — see queue + rendering progress\n"
+        "/status — same as /queue\n"
+        "/help — this message"
+    )
+
+
 def _telegram_inbox_loop() -> None:
     """Polls Telegram Bot for shared/uploaded .zip bundles (supports up to 2 GB via local API)."""
     if not (ENABLE_TELEGRAM_INBOX and TELEGRAM_BOT_TOKEN):
@@ -969,14 +1219,48 @@ def _telegram_inbox_loop() -> None:
                 msg = update.get("message") or update.get("channel_post") or {}
                 doc = msg.get("document")
                 chat_id = str((msg.get("chat") or {}).get("id") or "")
-                if not doc or not chat_id:
+                if not chat_id:
                     continue
-                file_name = str(doc.get("file_name") or "").lower()
-                if not file_name.endswith(".zip"):
+
+                # Commands: /start /help /queue /status
+                text = str(msg.get("text") or "").strip()
+                if text.startswith("/"):
+                    command = text.split()[0].split("@")[0].lower()
+                    if command in ("/start", "/help"):
+                        _send_telegram_message(chat_id, _telegram_help_text())
+                    elif command in ("/queue", "/status"):
+                        _send_telegram_message(chat_id, _telegram_queue_text())
+                    else:
+                        _send_telegram_message(
+                            chat_id,
+                            "🤔 Unknown command.\n" + _telegram_help_text(),
+                        )
+                    continue
+                if not doc:
+                    continue
+
+                file_name_raw = str(doc.get("file_name") or "bundle.zip")
+                if not file_name_raw.lower().endswith(".zip"):
+                    _send_telegram_message(
+                        chat_id,
+                        "⚠️ <b>Please send a .zip file</b>\n"
+                        f"I received <code>{_tg_escape(file_name_raw)}</code>. "
+                        "Export the ZIP from MCQ Reel Studio (Download ZIP, or "
+                        "send it to the backend) and share that .zip here.\n"
+                        "Send /queue to see the render queue.",
+                    )
                     continue
                 file_id = str(doc.get("file_id") or "")
                 if not file_id:
                     continue
+
+                status_message_id = _send_telegram_message(
+                    chat_id,
+                    "📥 <b>ZIP received — downloading…</b>\n"
+                    f"📦 <code>{_tg_escape(file_name_raw)}</code> · "
+                    f"{_format_bytes(doc.get('file_size'))}\n"
+                    "Checking the bundle and adding it to the render queue…",
+                )
                 info_resp = requests.get(
                     f"{api_base}/bot{TELEGRAM_BOT_TOKEN}/getFile",
                     params={"file_id": file_id},
@@ -984,7 +1268,16 @@ def _telegram_inbox_loop() -> None:
                 )
                 file_path = str(((info_resp.json().get("result") or {}).get("file_path")) or "")
                 if not file_path:
-                    _send_telegram_message(chat_id, "Could not fetch ZIP file from Telegram.")
+                    error_text = (
+                        "❌ <b>Could not download that ZIP from Telegram</b>\n"
+                        "Please send the .zip again. If it is over 20 MB, the "
+                        "cloud Bot API cannot fetch it — use the frontend "
+                        "Send ZIP to Render button, or a local Bot API server."
+                    )
+                    if status_message_id:
+                        _edit_telegram_message(chat_id, status_message_id, error_text)
+                    else:
+                        _send_telegram_message(chat_id, error_text)
                     continue
 
                 tmp_zip = WORK_ROOT / f"tg_{secrets.token_hex(6)}.zip"
@@ -1001,19 +1294,27 @@ def _telegram_inbox_loop() -> None:
                                 for chunk in dl.iter_content(chunk_size=1024 * 1024):
                                     if chunk:
                                         out.write(chunk)
-                    rec = _enqueue_from_zip_path(
+                    # Enqueue edits the "ZIP received" message into the live
+                    # queue/render status card for this job.
+                    _enqueue_from_zip_path(
                         tmp_zip,
                         source="telegram",
                         zip_size=tmp_zip.stat().st_size,
                         chat_id_override=chat_id,
                         force_telegram=True,
-                    )
-                    _send_telegram_message(
-                        chat_id,
-                        f"Queued '{rec['title']}' ({rec['questionCount']}Q). I will save it locally and send the MP4 back when done.",
+                        telegram_message_id=status_message_id,
                     )
                 except Exception as exc:
-                    _send_telegram_message(chat_id, f"Could not process ZIP: {exc}")
+                    error_text = (
+                        "❌ <b>Could not process that ZIP</b>\n"
+                        f"{_tg_escape(str(exc)[:500])}\n"
+                        "Make sure it is a render ZIP exported from MCQ Reel "
+                        "Studio (it must contain manifest.json), then send it again."
+                    )
+                    if status_message_id:
+                        _edit_telegram_message(chat_id, status_message_id, error_text)
+                    else:
+                        _send_telegram_message(chat_id, error_text)
                 finally:
                     tmp_zip.unlink(missing_ok=True)
         except Exception:
@@ -1151,7 +1452,15 @@ async def upload_zip(request: Request) -> JSONResponse:
             raise HTTPException(status_code=400, detail="Expected a valid ZIP bundle.")
 
         record = _enqueue_from_zip_path(zip_path, source="zip", zip_size=total_written)
-        return JSONResponse(status_code=202, content={"job": _public_job_view(record)})
+        view = _public_job_view(record)
+        message = (
+            f"ZIP received ({_format_bytes(total_written)}) · "
+            f"Queue #{view['queuePosition'] or 1}"
+            + (f" · Font: {record['fontName']}" if record.get("fontName") else "")
+        )
+        return JSONResponse(
+            status_code=202, content={"job": view, "message": message}
+        )
     except HTTPException:
         raise
     except Exception as exc:
